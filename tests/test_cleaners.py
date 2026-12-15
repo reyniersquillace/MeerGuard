@@ -115,3 +115,165 @@ class TestConfigurationsToString:
         cfgstr = cleaner.get_config_string()
         assert 'badchantol=' in cfgstr
         assert 'badsubtol=' in cfgstr
+
+
+class TestSurgicalPiecewiseConfigResolution:
+    """Regression: the optional piecewise-scaling params must resolve even
+    when a receiver/custom config overrides ``surgical_default_params``
+    without listing them.
+
+    Reproduces the ``-C UHF/UWL/L`` path: ``set_override_config`` replaces
+    ``surgical_default_params`` with a receiver string that has no
+    ``piecewise_scale``/``subint_mad_numpieces`` keys. Previously the cleaner
+    never set them and reading them in ``_clean`` raised ``KeyError``; now they
+    default to feature-off but a config may still enable them.
+    """
+
+    # A receiver-style config string WITHOUT the new piecewise keys.
+    _RECEIVER = ("template=None,chan_breakpoints=None,chan_numpieces=1,"
+                 "chan_order=1,chanthresh=5,subint_breakpoints=None,"
+                 "subint_numpieces=8;16,subint_order=2;1,subintthresh=5,"
+                 "plot=None")
+
+    def _load_with_override(self, override_string):
+        from coast_guard import config
+        cfg = config.cfg.get()
+        cfg.clear_overrides()
+        cfg.set_override_config('surgical_default_params', override_string)
+        try:
+            return cleaners.load_cleaner('surgical')
+        finally:
+            cfg.clear_overrides()
+
+    def test_defaults_when_config_omits_them(self):
+        c = self._load_with_override(self._RECEIVER)
+        # No KeyError, and the safe (feature-off) defaults are in place.
+        assert c.configs.piecewise_scale is False
+        assert c.configs.subint_mad_numpieces is None
+        # The receiver's own params still took effect.
+        assert c.configs.subint_numpieces == [8, 16]
+
+    def test_config_can_enable_piecewise(self):
+        c = self._load_with_override(
+            self._RECEIVER + ",piecewise_scale=True,subint_mad_numpieces=16")
+        assert c.configs.piecewise_scale is True
+        assert c.configs.subint_mad_numpieces == 16
+
+    def test_shipped_uwl_config_enables_piecewise(self):
+        # The shipped UWL receiver config (loaded via -C UWL) should turn
+        # piecewise MAD scaling on by default.
+        import os
+        from coast_guard import config
+        uwl_path = os.path.join(config.base_config_dir, 'receivers',
+                                'UWL_3K_Murriyang.cfg')
+        overrides = config.read_file(uwl_path, required=True)
+        c = self._load_with_override(overrides['surgical_default_params'])
+        assert c.configs.piecewise_scale is True
+        assert c.configs.subint_mad_numpieces == 16
+
+
+class TestSurgicalMaskModeConfigResolution:
+    """Regression: mask_mode/protect_thresh/stat_aggregation/
+    gaussian_mad_scaling/rotation_source/rotation_fit_dm/
+    rotation_dm_search_range/rotation_dm_diagnostic must resolve to
+    MeerGuard-identical defaults
+    even when a receiver/custom config overrides ``surgical_default_params``
+    without listing them -- same KeyError hazard, and same fix, as
+    TestSurgicalPiecewiseConfigResolution above.
+
+    Note: rotation_fit_dm's actual *validation* (raising when
+    rotation_source='predicted', or when rotation_fit_dm=True without
+    rotation_dm_search_range set) happens inside _clean(), which needs a
+    live psrchive Archive -- that is integration-test scope, not covered
+    here (see the module docstring). Only config *resolution* (does the
+    param come back with the right value/type) is unit-tested below.
+    """
+
+    _RECEIVER = ("template=None,chan_breakpoints=None,chan_numpieces=1,"
+                 "chan_order=1,chanthresh=5,subint_breakpoints=None,"
+                 "subint_numpieces=8;16,subint_order=2;1,subintthresh=5,"
+                 "plot=None")
+
+    def _load_with_override(self, override_string):
+        from coast_guard import config
+        cfg = config.cfg.get()
+        cfg.clear_overrides()
+        cfg.set_override_config('surgical_default_params', override_string)
+        try:
+            return cleaners.load_cleaner('surgical')
+        finally:
+            cfg.clear_overrides()
+
+    def test_fresh_cleaner_defaults_reproduce_meerguard(self):
+        # No config overrides at all -- the plain default.cfg path.
+        c = cleaners.load_cleaner('surgical')
+        assert c.configs.mask_mode == 'exclude'
+        assert c.configs.protect_thresh == pytest.approx(8.0)
+        assert c.configs.protect_min_subints == 4
+        assert c.configs.stat_aggregation == 'mean'
+        assert c.configs.gaussian_mad_scaling is True
+        assert c.configs.amp_fit_mode == 'per_cell'
+        assert c.configs.stat_bscrunch == 1
+        assert c.configs.rotation_source == 'fit'
+        assert c.configs.rotation_fit_dm is False
+        assert c.configs.rotation_dm_search_range is None
+        assert c.configs.rotation_dm_diagnostic is False
+
+    def test_defaults_when_config_omits_them(self):
+        c = self._load_with_override(self._RECEIVER)
+        assert c.configs.mask_mode == 'exclude'
+        assert c.configs.protect_thresh == pytest.approx(8.0)
+        assert c.configs.protect_min_subints == 4
+        assert c.configs.stat_aggregation == 'mean'
+        assert c.configs.gaussian_mad_scaling is True
+        assert c.configs.amp_fit_mode == 'per_cell'
+        assert c.configs.stat_bscrunch == 1
+        assert c.configs.rotation_source == 'fit'
+        assert c.configs.rotation_fit_dm is False
+        assert c.configs.rotation_dm_search_range is None
+        assert c.configs.rotation_dm_diagnostic is False
+        # The receiver's own params still took effect.
+        assert c.configs.subint_numpieces == [8, 16]
+
+    def test_config_can_override_each_new_param(self):
+        c = self._load_with_override(
+            self._RECEIVER + ",mask_mode=protect,protect_thresh=5.0,"
+                             "protect_min_subints=2,"
+                             "stat_aggregation=median,gaussian_mad_scaling=False,"
+                             "amp_fit_mode=pooled,stat_bscrunch=4,"
+                             "rotation_source=none,rotation_fit_dm=True,"
+                             "rotation_dm_search_range=0.05,"
+                             "rotation_dm_diagnostic=True")
+        assert c.configs.mask_mode == 'protect'
+        assert c.configs.protect_thresh == pytest.approx(5.0)
+        assert c.configs.protect_min_subints == 2
+        assert c.configs.stat_aggregation == 'median'
+        assert c.configs.gaussian_mad_scaling is False
+        assert c.configs.amp_fit_mode == 'pooled'
+        assert c.configs.stat_bscrunch == 4
+        assert c.configs.rotation_source == 'none'
+        assert c.configs.rotation_fit_dm is True
+        assert c.configs.rotation_dm_search_range == pytest.approx(0.05)
+        assert c.configs.rotation_dm_diagnostic is True
+
+    def test_shipped_uwl_config_keeps_meerguard_mask_defaults(self):
+        # UWL's receiver config turns piecewise_scale on but says nothing
+        # about mask_mode/stat_aggregation/gaussian_mad_scaling/amp_fit_mode/
+        # stat_bscrunch/rotation_source/rotation_fit_dm/
+        # rotation_dm_search_range -- those must still resolve to the
+        # MeerGuard-identical defaults, not KeyError.
+        import os
+        from coast_guard import config
+        uwl_path = os.path.join(config.base_config_dir, 'receivers',
+                                'UWL_3K_Murriyang.cfg')
+        overrides = config.read_file(uwl_path, required=True)
+        c = self._load_with_override(overrides['surgical_default_params'])
+        assert c.configs.mask_mode == 'exclude'
+        assert c.configs.stat_aggregation == 'mean'
+        assert c.configs.gaussian_mad_scaling is True
+        assert c.configs.amp_fit_mode == 'per_cell'
+        assert c.configs.stat_bscrunch == 1
+        assert c.configs.rotation_source == 'fit'
+        assert c.configs.rotation_fit_dm is False
+        assert c.configs.rotation_dm_search_range is None
+        assert c.configs.rotation_dm_diagnostic is False
